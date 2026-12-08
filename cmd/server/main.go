@@ -11,6 +11,7 @@ import (
 
 	"xin-chat-robot-agent/internal/agent"
 	"xin-chat-robot-agent/internal/api"
+	"xin-chat-robot-agent/internal/bargein"
 	"xin-chat-robot-agent/internal/config"
 	conversationcontext "xin-chat-robot-agent/internal/conversation/context"
 	conversationpostgres "xin-chat-robot-agent/internal/conversation/postgres"
@@ -119,7 +120,27 @@ func main() {
 	pipeline := voice.NewPipeline(agentRunner, memWriter, logger, voice.WithAppName(cfg.AgentID), voice.WithTurnRecorder(conversationStore), voice.WithCompactionTrigger(compactionTrigger))
 	// Barge-in also needs the client to keep sending microphone audio while TTS
 	// plays, so log the server's half to make a mismatch obvious.
-	logger.Info("barge-in config", "enabled", cfg.BargeIn.Enabled, "drain_timeout", cfg.BargeIn.DrainTimeout)
+	var bargeInClassifier bargein.Classifier
+	if cfg.BargeIn.Enabled && cfg.BargeIn.ModelPath != "" {
+		clf, err := bargein.NewONNXClassifier(bargein.ONNXConfig{
+			ModelPath:    cfg.BargeIn.ModelPath,
+			VocabPath:    cfg.BargeIn.VocabPath,
+			IntraThreads: cfg.BargeIn.IntraThreads,
+		})
+		if err != nil {
+			logger.Error("create barge-in ONNX classifier failed", "error", err)
+			os.Exit(1)
+		}
+		defer clf.Close()
+		bargeInClassifier = clf
+		logger.Info("barge-in ONNX classifier loaded",
+			"model_path", cfg.BargeIn.ModelPath,
+			"vocab_path", cfg.BargeIn.VocabPath,
+			"interrupt_threshold", cfg.BargeIn.InterruptThreshold,
+			"intra_threads", cfg.BargeIn.IntraThreads,
+		)
+	}
+	logger.Info("barge-in config", "enabled", cfg.BargeIn.Enabled, "drain_timeout", cfg.BargeIn.DrainTimeout, "semantic_classifier", bargeInClassifier != nil)
 	ttsFactory, err := newTTSFactory(cfg.TTS)
 	if err != nil {
 		logger.Error("create TTS factory failed", "error", err)
@@ -144,8 +165,10 @@ func main() {
 		},
 		api.WithTTSFactory(ttsFactory),
 		api.WithBargeIn(voice.BargeInConfig{
-			Enabled:      cfg.BargeIn.Enabled,
-			DrainTimeout: cfg.BargeIn.DrainTimeout,
+			Enabled:            cfg.BargeIn.Enabled,
+			DrainTimeout:       cfg.BargeIn.DrainTimeout,
+			Classifier:         bargeInClassifier,
+			InterruptThreshold: cfg.BargeIn.InterruptThreshold,
 		}),
 		api.WithSessionClose(func(ctx context.Context, userID, sessionID string) {
 			memWriter.Flush(userID)

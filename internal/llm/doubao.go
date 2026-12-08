@@ -16,6 +16,7 @@ import (
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
 
+	"xin-chat-robot-agent/internal/agentcontext"
 	"xin-chat-robot-agent/internal/vision"
 )
 
@@ -127,6 +128,9 @@ func (m *DoubaoLLM) newChatRequest(ctx context.Context, req *model.LLMRequest, s
 		}
 		messages = append(messages, doubaoRequestMessage{Role: doubaoRole(content.Role), Content: text})
 	}
+	if info, ok := agentcontext.PlaybackInterruptionFromContext(ctx); ok {
+		truncateInterruptedAssistantMessage(messages, info)
+	}
 	if frame, ok := vision.FrameFromContext(ctx); ok {
 		if err := appendVisionFrame(messages, frame); err != nil {
 			return doubaoChatRequest{}, err
@@ -211,6 +215,42 @@ func (m *DoubaoLLM) readStream(body io.Reader, yield func(*model.LLMResponse, er
 		}
 	}
 	yield(&model.LLMResponse{Content: genai.NewContentFromText(full.String(), genai.RoleModel)}, nil)
+}
+
+// truncateInterruptedAssistantMessage rewrites the interrupted assistant turn
+// in the outgoing LLM messages to stop at SpokenText so fast non-thinking
+// models do not get misled by seeing their own full unplayed reply in history.
+func truncateInterruptedAssistantMessage(messages []doubaoRequestMessage, info agentcontext.PlaybackInterruption) {
+	spoken := strings.TrimSpace(info.SpokenText)
+	unspoken := strings.TrimSpace(info.UnspokenText)
+	if unspoken == "" {
+		return
+	}
+	// Match the most recent assistant message whose text contains the unspoken
+	// suffix (or starts with the spoken prefix).
+	needle := unspoken
+	if r := []rune(needle); len(r) > 16 {
+		needle = string(r[:16])
+	}
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role != "assistant" {
+			continue
+		}
+		text, ok := messages[i].Content.(string)
+		if !ok || text == "" {
+			continue
+		}
+		// Match even if the original message had newlines stripped by TTS chunking.
+		compact := strings.ReplaceAll(strings.ReplaceAll(text, "\n", ""), "\r", "")
+		if strings.Contains(compact, needle) {
+			if spoken == "" {
+				messages[i].Content = "[该条语音回复在开始播报前已被用户打断，用户未听到任何内容]"
+			} else {
+				messages[i].Content = spoken + "\n[语音播报在此处被用户打断，后续内容尚未播出]"
+			}
+			return
+		}
+	}
 }
 
 func appendVisionFrame(messages []doubaoRequestMessage, frame vision.Frame) error {

@@ -76,6 +76,20 @@ func New(config Config) llmagent.BeforeModelCallback {
 			config.Logger.Warn("memory profile injection failed", "error", memoryErr, "user_id", ctx.UserID())
 		}
 		sections := formatSections(summary, memories)
+		if info, ok := PlaybackInterruptionFromContext(ctx); ok {
+			if pb := formatPlaybackInterruption(info); pb != "" {
+				if sections != "" {
+					sections += "\n\n" + pb
+				} else {
+					sections = pb
+				}
+				config.Logger.Info("playback interruption injected into system instruction",
+					"user_id", ctx.UserID(),
+					"spoken_runes", utf8.RuneCountInString(info.SpokenText),
+					"unspoken_runes", utf8.RuneCountInString(info.UnspokenText),
+				)
+			}
+		}
 		if sections == "" {
 			return nil, nil
 		}

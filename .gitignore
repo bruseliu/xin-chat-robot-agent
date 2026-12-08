@@ -19,5 +19,8 @@ __pycache__/
 # Local Python virtual environments
 .venv/
 
+# Large local barge-in ONNX model weights
+models/bargein/*.onnx
+
 # Workstation-specific service notes and local launch configuration
 .local/

@@ -397,6 +397,10 @@ func (s *Server) handleVoiceStream(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				session.SetLatestFrame(frame)
+			case "playback_progress":
+				session.ReportPlaybackProgress(msg.PlayedMs, false)
+			case "playback_done":
+				session.ReportPlaybackProgress(msg.PlayedMs, true)
 			case "final":
 				out, err := session.ProcessAudio(r.Context(), voice.AudioChunk{SampleRate: sampleRate, Final: true})
 				if err != nil {
@@ -422,6 +426,7 @@ type voiceControlMessage struct {
 	Type     string `json:"type"`
 	MIMEType string `json:"mime_type,omitempty"`
 	Data     string `json:"data,omitempty"`
+	PlayedMs int64  `json:"played_ms,omitempty"`
 }
 
 func writeWSError(conn *websocket.Conn, code string, err error) {

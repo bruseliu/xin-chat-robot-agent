@@ -25,8 +25,12 @@ type Config struct {
 // progress. Requires echo-free input: with speakers and no AEC the microphone
 // hears the assistant's own TTS, which would interrupt itself.
 type BargeInConfig struct {
-	Enabled      bool
-	DrainTimeout time.Duration
+	Enabled            bool
+	DrainTimeout       time.Duration
+	ModelPath          string
+	VocabPath          string
+	InterruptThreshold float64
+	IntraThreads       int
 }
 
 type SessionConfig struct {
@@ -187,8 +191,12 @@ func Load() Config {
 		},
 		TTS: TTSConfig{Provider: envString("TTS_PROVIDER", "none"), DoubaoURL: envString("DOUBAO_TTS_URL", "wss://openspeech.bytedance.com/api/v3/tts/bidirection"), DoubaoAppID: envString("DOUBAO_TTS_APP_ID", ""), DoubaoAccessToken: envString("DOUBAO_TTS_ACCESS_TOKEN", ""), DoubaoResourceID: envString("DOUBAO_TTS_RESOURCE_ID", "volc.service_type.10029"), DoubaoSpeaker: envString("DOUBAO_TTS_SPEAKER", ""), SampleRate: envInt("DOUBAO_TTS_SAMPLE_RATE", 24000)},
 		BargeIn: BargeInConfig{
-			Enabled:      envBool("BARGE_IN_ENABLED", true),
-			DrainTimeout: time.Duration(envInt("BARGE_IN_DRAIN_TIMEOUT_MS", 500)) * time.Millisecond,
+			Enabled:            envBool("BARGE_IN_ENABLED", true),
+			DrainTimeout:       time.Duration(envInt("BARGE_IN_DRAIN_TIMEOUT_MS", 500)) * time.Millisecond,
+			ModelPath:          envString("BARGE_IN_MODEL_PATH", ""),
+			VocabPath:          envString("BARGE_IN_VOCAB_PATH", ""),
+			InterruptThreshold: envFloat64("BARGE_IN_INTERRUPT_THRESHOLD", 0.75),
+			IntraThreads:       envInt("BARGE_IN_INTRA_THREADS", 4),
 		},
 		Vision: VisionConfig{
 			Enabled:       envBool("VISION_ENABLED", false),
@@ -267,4 +275,16 @@ func envFloat32(key string, fallback float32) float32 {
 		return fallback
 	}
 	return float32(value)
+}
+
+func envFloat64(key string, fallback float64) float64 {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return fallback
+	}
+	return value
 }

@@ -32,23 +32,37 @@ const (
 	eventTTSResponse   = 352
 )
 
+const (
+	defaultDoubaoDialTimeout  = 3 * time.Second
+	defaultDoubaoStartTimeout = 4 * time.Second
+	defaultDoubaoDialRetries  = 2
+	defaultDoubaoIdleTTL      = 45 * time.Second
+)
+
 type DoubaoConfig struct {
 	URL, AppID, AccessToken, ResourceID, Speaker string
 	SampleRate                                   int
 	Timeout                                      time.Duration
+	DialTimeout                                  time.Duration
+	StartTimeout                                 time.Duration
+	MaxRetries                                   int
 	Dialer                                       *websocket.Dialer
 }
 
 type DoubaoStream struct {
-	conn      *websocket.Conn
-	cfg       DoubaoConfig
-	id        string
-	audio     chan AudioChunk
-	errs      chan error
-	started   chan struct{}
-	done      chan struct{}
-	writeMu   sync.Mutex
-	closeOnce sync.Once
+	conn       *websocket.Conn
+	cfg        DoubaoConfig
+	id         string
+	audio      chan AudioChunk
+	errs       chan error
+	started    chan struct{}
+	done       chan struct{}
+	writeMu    sync.Mutex
+	closeOnce  sync.Once
+	cancelMu   sync.Mutex
+	cancelled  bool
+	finishedOK bool
+	releaseFn  func(conn *websocket.Conn, reusable bool)
 }
 
 type doubaoPayload struct {
@@ -78,39 +92,83 @@ func NewDoubaoStream(ctx context.Context, cfg DoubaoConfig) (*DoubaoStream, erro
 	if strings.TrimSpace(cfg.AppID) == "" || strings.TrimSpace(cfg.AccessToken) == "" || strings.TrimSpace(cfg.Speaker) == "" {
 		return nil, fmt.Errorf("doubao TTS app id, access token, and speaker are required")
 	}
+	var lastErr error
+	attempts := cfg.MaxRetries + 1
+	for attempt := 0; attempt < attempts; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		conn, err := dialDoubaoConn(ctx, cfg)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		s, err := startDoubaoSessionOnConn(ctx, conn, cfg, nil)
+		if err != nil {
+			_ = conn.Close()
+			lastErr = err
+			continue
+		}
+		return s, nil
+	}
+	return nil, lastErr
+}
+
+func dialDoubaoConn(ctx context.Context, cfg DoubaoConfig) (*websocket.Conn, error) {
 	dialer := cfg.Dialer
 	if dialer == nil {
-		dialer = websocket.DefaultDialer
+		base := *websocket.DefaultDialer
+		base.HandshakeTimeout = cfg.DialTimeout
+		dialer = &base
 	}
 	headers := http.Header{}
 	headers.Set("X-Api-App-Key", cfg.AppID)
 	headers.Set("X-Api-Access-Key", cfg.AccessToken)
 	headers.Set("X-Api-Resource-Id", cfg.ResourceID)
 	headers.Set("X-Api-Connect-Id", uuid.NewString())
-	conn, _, err := dialer.DialContext(ctx, cfg.URL, headers)
+	dialCtx, cancel := context.WithTimeout(ctx, cfg.DialTimeout)
+	defer cancel()
+	conn, _, err := dialer.DialContext(dialCtx, cfg.URL, headers)
 	if err != nil {
 		return nil, fmt.Errorf("dial doubao TTS: %w", err)
 	}
-	s := &DoubaoStream{conn: conn, cfg: cfg, id: uuid.NewString(), audio: make(chan AudioChunk, 32), errs: make(chan error, 1), started: make(chan struct{}), done: make(chan struct{})}
+	return conn, nil
+}
+
+func startDoubaoSessionOnConn(ctx context.Context, conn *websocket.Conn, cfg DoubaoConfig, releaseFn func(*websocket.Conn, bool)) (*DoubaoStream, error) {
+	s := &DoubaoStream{
+		conn:      conn,
+		cfg:       cfg,
+		id:        uuid.NewString(),
+		audio:     make(chan AudioChunk, 32),
+		errs:      make(chan error, 1),
+		started:   make(chan struct{}),
+		done:      make(chan struct{}),
+		releaseFn: releaseFn,
+	}
 	go s.readLoop()
 	if err := s.send(eventStartSession, ""); err != nil {
-		_ = s.Close()
+		_ = s.closeDiscard()
 		return nil, err
 	}
-	timer := time.NewTimer(cfg.Timeout)
+	startTimeout := cfg.StartTimeout
+	if cfg.Timeout < startTimeout {
+		startTimeout = cfg.Timeout
+	}
+	timer := time.NewTimer(startTimeout)
 	defer timer.Stop()
 	select {
 	case <-s.started:
 		return s, nil
 	case err := <-s.errs:
-		_ = s.Close()
+		_ = s.closeDiscard()
 		return nil, err
 	case <-ctx.Done():
-		_ = s.Close()
+		_ = s.closeDiscard()
 		return nil, ctx.Err()
 	case <-timer.C:
-		_ = s.Close()
-		return nil, fmt.Errorf("doubao TTS session start timeout after %s", cfg.Timeout)
+		_ = s.closeDiscard()
+		return nil, fmt.Errorf("doubao TTS session start timeout after %s", startTimeout)
 	}
 }
 
@@ -127,6 +185,15 @@ func normalizeDoubaoConfig(cfg DoubaoConfig) DoubaoConfig {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 30 * time.Second
 	}
+	if cfg.DialTimeout <= 0 {
+		cfg.DialTimeout = defaultDoubaoDialTimeout
+	}
+	if cfg.StartTimeout <= 0 {
+		cfg.StartTimeout = defaultDoubaoStartTimeout
+	}
+	if cfg.MaxRetries <= 0 {
+		cfg.MaxRetries = defaultDoubaoDialRetries
+	}
 	return cfg
 }
 
@@ -137,14 +204,36 @@ func (s *DoubaoStream) WriteText(_ context.Context, text string) error {
 	return s.send(eventTaskRequest, text)
 }
 func (s *DoubaoStream) Finish(context.Context) error { return s.send(eventFinishSession, "") }
-func (s *DoubaoStream) Cancel(context.Context) error { return s.send(eventCancelSession, "") }
-func (s *DoubaoStream) Audio() <-chan AudioChunk     { return s.audio }
-func (s *DoubaoStream) Errors() <-chan error         { return s.errs }
-func (s *DoubaoStream) SampleRate() int              { return s.cfg.SampleRate }
+func (s *DoubaoStream) Cancel(context.Context) error {
+	s.cancelMu.Lock()
+	s.cancelled = true
+	s.cancelMu.Unlock()
+	return s.send(eventCancelSession, "")
+}
+func (s *DoubaoStream) Audio() <-chan AudioChunk { return s.audio }
+func (s *DoubaoStream) Errors() <-chan error     { return s.errs }
+func (s *DoubaoStream) SampleRate() int          { return s.cfg.SampleRate }
 func (s *DoubaoStream) Close() error {
 	var err error
-	s.closeOnce.Do(func() { close(s.done); err = s.conn.Close() })
+	s.closeOnce.Do(func() {
+		close(s.done)
+		s.cancelMu.Lock()
+		reusable := s.finishedOK && !s.cancelled
+		s.cancelMu.Unlock()
+		if s.releaseFn != nil {
+			s.releaseFn(s.conn, reusable)
+			return
+		}
+		err = s.conn.Close()
+	})
 	return err
+}
+
+func (s *DoubaoStream) closeDiscard() error {
+	s.cancelMu.Lock()
+	s.cancelled = true
+	s.cancelMu.Unlock()
+	return s.Close()
 }
 
 func (s *DoubaoStream) send(event int32, text string) error {
@@ -208,6 +297,9 @@ func (s *DoubaoStream) readLoop() {
 				s.audio <- AudioChunk{PCM: append([]byte(nil), frame.Payload...)}
 			}
 		case eventSessionDone:
+			s.cancelMu.Lock()
+			s.finishedOK = true
+			s.cancelMu.Unlock()
 			s.audio <- AudioChunk{Final: true}
 			return
 		case eventSessionFailed:

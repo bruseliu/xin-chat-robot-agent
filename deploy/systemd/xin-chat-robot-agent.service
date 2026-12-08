@@ -1,0 +1,18 @@
+[Unit]
+Description=Xin Chat Robot Agent (Realtime Voice Server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/xin-chat-robot-agent
+EnvironmentFile=%h/xin-chat-robot-agent/.env
+UnsetEnvironment=http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+ExecStart=%h/xin-chat-robot-agent/server
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

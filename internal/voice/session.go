@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"xin-chat-robot-agent/internal/agent"
+	"xin-chat-robot-agent/internal/agentcontext"
+	"xin-chat-robot-agent/internal/bargein"
 	"xin-chat-robot-agent/internal/tts"
 	"xin-chat-robot-agent/internal/vad"
 	"xin-chat-robot-agent/internal/vision"
@@ -97,6 +99,10 @@ type VoiceSession struct {
 
 	frameMu     sync.RWMutex
 	latestFrame *vision.Frame
+
+	aiTextMu     sync.RWMutex
+	activeAIText string
+	playback     playbackTracker
 
 	// turnMu guards turnCancel/turnDone, which describe the turn currently in
 	// flight. Both are nil while idle.
@@ -258,6 +264,88 @@ func (s *VoiceSession) Outputs() <-chan VoiceTurnOutput {
 	return s.outputs
 }
 
+const activeAITextMaxRunes = 48
+
+func (s *VoiceSession) appendActiveAIText(chunk string) {
+	chunk = strings.TrimSpace(chunk)
+	if chunk == "" {
+		return
+	}
+	s.aiTextMu.Lock()
+	combined := s.activeAIText + chunk
+	if runes := []rune(combined); len(runes) > activeAITextMaxRunes {
+		combined = string(runes[len(runes)-activeAITextMaxRunes:])
+	}
+	s.activeAIText = combined
+	s.aiTextMu.Unlock()
+}
+
+func (s *VoiceSession) currentActiveAIText() string {
+	if txt := s.playback.activeAITextWindow(time.Now(), activeAITextMaxRunes); txt != "" {
+		return txt
+	}
+	s.aiTextMu.RLock()
+	txt := s.activeAIText
+	s.aiTextMu.RUnlock()
+	return txt
+}
+
+func (s *VoiceSession) clearActiveAIText() {
+	s.aiTextMu.Lock()
+	s.activeAIText = ""
+	s.aiTextMu.Unlock()
+}
+
+// ReportPlaybackProgress updates the client's actual audio playback position.
+// When done is true, the client has finished playing out all queued TTS audio.
+func (s *VoiceSession) ReportPlaybackProgress(playedMs int64, done bool) {
+	if s == nil {
+		return
+	}
+	s.playback.reportClientProgress(playedMs, done)
+}
+
+func (s *VoiceSession) isAssistantSpeaking() bool {
+	return s.turnActive.Load() || s.playback.isPlaying(time.Now())
+}
+
+// shouldInterrupt evaluates whether userText spoken while a turn is active
+// represents a genuine barge-in. When no classifier is configured it returns
+// true; on classifier error/timeout it fails open so barge-in never deadlocks.
+func (s *VoiceSession) shouldInterrupt(userText string, isPartial bool) bool {
+	if s.cfg.BargeIn.Classifier == nil {
+		return true
+	}
+	userText = strings.TrimSpace(userText)
+	if userText == "" {
+		return false
+	}
+	aiText := s.currentActiveAIText()
+	if aiText == "" {
+		// Assistant has not started speaking yet (still thinking or dialing TTS):
+		// user speech cannot be a backchannel or echo. Let final sentences
+		// interrupt a slow/stuck turn, while ignoring noisy partials.
+		return !isPartial
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, defaultBargeInClassifyTimeout)
+	defer cancel()
+	dec, err := s.cfg.BargeIn.Classifier.Classify(ctx, aiText, userText)
+	if err != nil {
+		s.logger.Warn("barge-in classifier failed, falling back to interrupt", "error", err, "is_partial", isPartial, "user_text", userText)
+		return !isPartial
+	}
+	interrupt := dec.Label == bargein.LabelInterrupt && dec.Confidence >= s.cfg.BargeIn.InterruptThreshold
+	s.logger.Info("barge-in classified",
+		"label", dec.Label,
+		"confidence", dec.Confidence,
+		"interrupt", interrupt,
+		"is_partial", isPartial,
+		"ai_text", aiText,
+		"user_text", userText,
+	)
+	return interrupt
+}
+
 // consumeServerEndpointingTranscripts dispatches turns; it must not block on one,
 // otherwise a second utterance cannot be observed while the first is still
 // speaking and barge-in is impossible.
@@ -272,6 +360,7 @@ func (s *VoiceSession) consumeServerEndpointingTranscripts() {
 	}()
 	sentences := s.endpointing.SentenceTranscripts()
 	partials := s.endpointing.PartialTranscripts()
+	lastPartialChecked := ""
 
 	for sentences != nil || partials != nil {
 		select {
@@ -283,11 +372,16 @@ func (s *VoiceSession) consumeServerEndpointingTranscripts() {
 			if !transcript.IsFinal || strings.TrimSpace(transcript.Text) == "" {
 				continue
 			}
+			lastPartialChecked = ""
 			s.logger.Info("asr sentence", "text", transcript.Text)
-			if s.turnActive.Load() {
+			if s.isAssistantSpeaking() {
 				if !s.cfg.BargeIn.Enabled {
 					// Half-duplex: let the current reply finish and drop this.
 					s.logger.Info("sentence dropped, turn in progress", "text", transcript.Text)
+					continue
+				}
+				if !s.shouldInterrupt(transcript.Text, false) {
+					s.logger.Info("barge-in suppressed by classifier", "text", transcript.Text)
 					continue
 				}
 				s.interruptTurn("barge_in", true)
@@ -298,10 +392,19 @@ func (s *VoiceSession) consumeServerEndpointingTranscripts() {
 				partials = nil
 				continue
 			}
-			if strings.TrimSpace(partial.Text) == "" {
+			trimmed := strings.TrimSpace(partial.Text)
+			if trimmed == "" {
 				continue
 			}
 			s.emitControl(VoiceTurnOutput{Type: "partial", Transcript: partial})
+			if s.cfg.BargeIn.Enabled && s.cfg.BargeIn.Classifier != nil && s.isAssistantSpeaking() {
+				if trimmed != lastPartialChecked && len([]rune(trimmed)) >= s.cfg.BargeIn.MinPartialRunes {
+					lastPartialChecked = trimmed
+					if s.shouldInterrupt(trimmed, true) {
+						s.interruptTurn("barge_in", true)
+					}
+				}
+			}
 		}
 	}
 }
@@ -309,6 +412,13 @@ func (s *VoiceSession) consumeServerEndpointingTranscripts() {
 // startTurn runs one turn in its own goroutine and returns its output epoch.
 func (s *VoiceSession) startTurn(transcript Transcript) uint64 {
 	ctx, cancel := context.WithCancel(s.ctx)
+	if info, ok := s.playback.consumePending(); ok {
+		ctx = agentcontext.WithPlaybackInterruption(ctx, info)
+		s.logger.Info("attaching interrupted playback context to turn",
+			"spoken_runes", len([]rune(info.SpokenText)),
+			"unspoken_runes", len([]rune(info.UnspokenText)),
+		)
+	}
 	done := make(chan struct{})
 
 	s.emitMu.Lock()
@@ -337,6 +447,7 @@ func (s *VoiceSession) startTurn(transcript Transcript) uint64 {
 		// has waited on done is guaranteed to see an idle session.
 		defer close(done)
 		defer cancel()
+		defer s.clearActiveAIText()
 		defer s.turnActive.Store(false)
 
 		output, err := s.runTextTurn(ctx, seq, transcript, frame)
@@ -371,15 +482,24 @@ func (s *VoiceSession) awaitTurn() {
 	<-done
 }
 
-// interruptTurn cancels the in-flight turn and waits for it to unwind. Safe to
-// call concurrently and when idle.
+// interruptTurn cancels the in-flight turn (and/or active client playback) and
+// waits for it to unwind. Safe to call concurrently and when idle.
 func (s *VoiceSession) interruptTurn(reason string, notify bool) {
 	s.turnMu.Lock()
 	cancel, done := s.turnCancel, s.turnDone
 	s.turnCancel, s.turnDone = nil, nil
 	s.turnMu.Unlock()
-	if cancel == nil {
+
+	playing := s.playback.isPlaying(time.Now())
+	if cancel == nil && !playing {
 		return
+	}
+
+	if info, ok := s.playback.markInterrupted(time.Now()); ok && reason == "barge_in" {
+		s.logger.Info("captured interrupted playback position",
+			"spoken_text", info.SpokenText,
+			"unspoken_text", info.UnspokenText,
+		)
 	}
 
 	// Retire the epoch before cancelling so nothing the dying turn produces on
@@ -388,14 +508,19 @@ func (s *VoiceSession) interruptTurn(reason string, notify bool) {
 	s.turnSeq.Add(1)
 	s.emitMu.Unlock()
 
-	cancel()
+	if cancel != nil {
+		cancel()
+	}
 	s.cancelActiveTTS()
+	s.clearActiveAIText()
 
 	// Not holding turnMu here: a second interrupt would otherwise deadlock.
-	select {
-	case <-done:
-	case <-time.After(s.cfg.BargeIn.DrainTimeout):
-		s.logger.Warn("turn interrupt drain timed out", "reason", reason)
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(s.cfg.BargeIn.DrainTimeout):
+			s.logger.Warn("turn interrupt drain timed out", "reason", reason)
+		}
 	}
 
 	if notify {
@@ -431,6 +556,7 @@ func (s *VoiceSession) runTextTurn(ctx context.Context, seq uint64, transcript T
 		}
 		speech = nextSpeech
 		ttsStartedAt := time.Now()
+		s.playback.start(speech.SampleRate())
 		s.logger.Info("tts started", "sample_rate", speech.SampleRate(), "asr_final_to_tts_start", time.Since(turnStartedAt))
 		speechDone = make(chan struct{})
 		s.setActiveTTS(speech)
@@ -468,10 +594,14 @@ func (s *VoiceSession) runTextTurn(ctx context.Context, seq uint64, transcript T
 		if speech != nil {
 			wroteDelta = true
 			for _, chunk := range textChunker.Push(event.TextDelta) {
+				s.appendActiveAIText(chunk)
+				s.playback.appendText(chunk)
 				if speechWriteErr = speech.WriteText(ctx, chunk); speechWriteErr != nil {
 					return false
 				}
 			}
+		} else {
+			s.appendActiveAIText(event.TextDelta)
 		}
 		return true
 	})
@@ -490,6 +620,8 @@ func (s *VoiceSession) runTextTurn(ctx context.Context, seq uint64, transcript T
 	if speech != nil {
 		if wroteDelta {
 			if chunk := textChunker.Flush(); chunk != "" {
+				s.appendActiveAIText(chunk)
+				s.playback.appendText(chunk)
 				if err := speech.WriteText(ctx, chunk); err != nil {
 					s.abortSpeech(speech, speechDone)
 					return VoiceTurnOutput{}, err
@@ -497,6 +629,8 @@ func (s *VoiceSession) runTextTurn(ctx context.Context, seq uint64, transcript T
 			}
 		}
 		if !wroteDelta && strings.TrimSpace(response.Text) != "" {
+			s.appendActiveAIText(response.Text)
+			s.playback.appendText(response.Text)
 			if err := speech.WriteText(ctx, response.Text); err != nil {
 				s.abortSpeech(speech, speechDone)
 				return VoiceTurnOutput{}, err
@@ -546,6 +680,7 @@ func (s *VoiceSession) forwardTTSAudio(ctx context.Context, seq uint64, speech t
 					firstAudio = false
 					s.logger.Info("tts first audio", "asr_final_to_tts_first_audio", time.Since(turnStartedAt), "tts_start_to_first_audio", time.Since(ttsStartedAt))
 				}
+				s.playback.recordPCM(len(chunk.PCM), time.Now())
 				s.emit(seq, VoiceTurnOutput{Type: "tts_audio", AudioPCM: chunk.PCM})
 			}
 			if chunk.Final {
@@ -606,7 +741,7 @@ func (s *VoiceSession) ProcessAudio(ctx context.Context, chunk AudioChunk) (Voic
 		s.inputPeak, s.inputEnergy, s.inputSamples = 0, 0, 0
 		s.vadFrames, s.vadProbabilityMin, s.vadProbabilityMax = 0, 0, 0
 	}
-	if vadOut.VADStart && s.cfg.BargeIn.Enabled && s.turnActive.Load() {
+	if vadOut.VADStart && s.cfg.BargeIn.Enabled && s.cfg.BargeIn.Classifier == nil && s.turnActive.Load() {
 		s.logger.Info("vad speech start detected, interrupting active turn")
 		s.interruptTurn("barge_in", true)
 	}

@@ -1,8 +1,17 @@
 package voice
 
-import "time"
+import (
+	"time"
 
-const defaultBargeInDrainTimeout = 500 * time.Millisecond
+	"xin-chat-robot-agent/internal/bargein"
+)
+
+const (
+	defaultBargeInDrainTimeout       = 500 * time.Millisecond
+	defaultBargeInInterruptThreshold = 0.75
+	defaultBargeInMinPartialRunes    = 2
+	defaultBargeInClassifyTimeout    = 100 * time.Millisecond
+)
 
 // BargeInConfig controls whether a new utterance may interrupt the turn that is
 // already running.
@@ -19,11 +28,28 @@ type BargeInConfig struct {
 	// its TTS forwarder to unwind before giving up and relying on the output
 	// epoch to discard whatever they still produce.
 	DrainTimeout time.Duration
+	// Classifier optionally gates barge-in semantically (IGNORE / BACKCHANNEL /
+	// INTERRUPT). When non-nil, VADStart no longer blindly cancels TTS; instead
+	// streaming partials and final sentences are classified against the active
+	// assistant utterance.
+	Classifier bargein.Classifier
+	// InterruptThreshold is the minimum INTERRUPT probability required to trigger
+	// an interrupt when Classifier is set. Defaults to 0.75.
+	InterruptThreshold float64
+	// MinPartialRunes is the minimum trimmed rune count before a partial
+	// transcript is sent to Classifier. Defaults to 2.
+	MinPartialRunes int
 }
 
 func (c BargeInConfig) normalize() BargeInConfig {
 	if c.DrainTimeout <= 0 {
 		c.DrainTimeout = defaultBargeInDrainTimeout
+	}
+	if c.InterruptThreshold <= 0 || c.InterruptThreshold > 1 {
+		c.InterruptThreshold = defaultBargeInInterruptThreshold
+	}
+	if c.MinPartialRunes <= 0 {
+		c.MinPartialRunes = defaultBargeInMinPartialRunes
 	}
 	return c
 }

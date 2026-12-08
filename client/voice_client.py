@@ -149,6 +149,17 @@ class TTSPlayer:
         # turn cannot be heard even if a stray frame arrives late.
         self.accepting = False
         self.playing = False
+        self._flushed = False
+        self._played_bytes = 0
+        self._done_callbacks = []
+
+    def on_playback_done(self, cb):
+        self._done_callbacks.append(cb)
+
+    def played_ms(self) -> int:
+        with self._lock:
+            sr = self._sample_rate or 16000
+            return int(self._played_bytes * 1000 // (sr * 2))
 
     def _ensure_stream(self, sample_rate: int):
         if self._stream is not None and self._sample_rate == sample_rate:
@@ -174,11 +185,25 @@ class TTSPlayer:
     def _play_loop(self):
         while self._running:
             chunk = None
+            fire_done = False
+            played_ms_snapshot = 0
             with self._lock:
                 if self._queue:
                     chunk = self._queue.popleft()
+                elif self._flushed and self.playing:
+                    self.playing = False
+                    self._flushed = False
+                    fire_done = True
+                    sr = self._sample_rate or 16000
+                    played_ms_snapshot = int(self._played_bytes * 1000 // (sr * 2))
+            if fire_done:
+                for cb in self._done_callbacks:
+                    try:
+                        cb(played_ms_snapshot)
+                    except Exception:
+                        pass
             if chunk is None:
-                self._wake.wait(timeout=0.1)
+                self._wake.wait(timeout=0.05)
                 self._wake.clear()
                 continue
             stream = self._stream
@@ -186,6 +211,9 @@ class TTSPlayer:
                 continue
             try:
                 stream.write(chunk)
+                with self._lock:
+                    if self.playing:
+                        self._played_bytes += len(chunk)
             except Exception:
                 # A device hiccup must not kill playback for the rest of the session.
                 pass
@@ -195,8 +223,10 @@ class TTSPlayer:
         self._ensure_stream(sample_rate or 16000)
         with self._lock:
             self._queue.clear()
-        self.accepting = True
-        self.playing = True
+            self._played_bytes = 0
+            self._flushed = False
+            self.accepting = True
+            self.playing = True
 
     def feed(self, pcm: bytes):
         if not self.accepting:
@@ -207,15 +237,21 @@ class TTSPlayer:
 
     def flush(self):
         """The server finished sending; let what is queued play out."""
-        self.accepting = False
-        self.playing = False
-
-    def stop(self):
-        """Barge-in: drop whatever has not been played yet."""
-        self.accepting = False
-        self.playing = False
         with self._lock:
+            self.accepting = False
+            self._flushed = True
+        self._wake.set()
+
+    def stop(self) -> int:
+        """Barge-in: drop whatever has not been played yet and return played_ms."""
+        with self._lock:
+            sr = self._sample_rate or 16000
+            ms = int(self._played_bytes * 1000 // (sr * 2))
+            self.accepting = False
+            self.playing = False
+            self._flushed = False
             self._queue.clear()
+        return ms
 
     def close(self):
         self._running = False
@@ -280,6 +316,31 @@ async def send_camera_frames(ws: websockets.WebSocketClientProtocol, camera: Cam
         pass
     except Exception as exc:
         print(f"[camera] Upload failed: {exc}")
+
+
+async def send_playback_progress(ws: websockets.WebSocketClientProtocol, player: TTSPlayer, stop_event: asyncio.Event, send_lock: asyncio.Lock, done_queue: asyncio.Queue):
+    """Report actual playback progress (~500ms while playing) and playback_done."""
+    last_sent_ms = -1
+    try:
+        while not stop_event.is_set():
+            try:
+                done_ms = await asyncio.wait_for(done_queue.get(), timeout=0.5)
+                payload = {"type": "playback_done", "played_ms": done_ms}
+                async with send_lock:
+                    await ws.send(json.dumps(payload, separators=(",", ":")))
+                last_sent_ms = -1
+                continue
+            except asyncio.TimeoutError:
+                pass
+            if player.playing:
+                ms = player.played_ms()
+                if ms > 0 and ms != last_sent_ms:
+                    payload = {"type": "playback_progress", "played_ms": ms}
+                    async with send_lock:
+                        await ws.send(json.dumps(payload, separators=(",", ":")))
+                    last_sent_ms = ms
+    except (asyncio.CancelledError, websockets.exceptions.ConnectionClosed):
+        pass
 
 
 async def recv_messages(ws: websockets.WebSocketClientProtocol, player: TTSPlayer, stop_event: asyncio.Event):
@@ -363,14 +424,17 @@ async def main():
         async with websockets.connect(url, max_size=10 * 1024 * 1024, ping_interval=30, ping_timeout=60, proxy=None) as ws:
             print("[client] Connected. Press Ctrl+C to stop.\n")
             send_lock = asyncio.Lock()
+            loop = asyncio.get_event_loop()
+            done_queue = asyncio.Queue()
+            player.on_playback_done(lambda ms: loop.call_soon_threadsafe(done_queue.put_nowait, ms))
             tasks = [
                 asyncio.create_task(send_mic_audio(ws, stop_event, player, send_lock)),
+                asyncio.create_task(send_playback_progress(ws, player, stop_event, send_lock, done_queue)),
                 asyncio.create_task(recv_messages(ws, player, stop_event)),
             ]
             if camera is not None:
                 tasks.append(asyncio.create_task(send_camera_frames(ws, camera, stop_event, send_lock)))
 
-            loop = asyncio.get_event_loop()
             loop.add_signal_handler(signal.SIGINT, lambda: stop_event.set())
             await stop_event.wait()
 
