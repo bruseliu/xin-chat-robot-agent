@@ -108,6 +108,54 @@ FUNASR_TIMEOUT_SECONDS=30
 
 Start the private service with [deploy/funasr/README.md](deploy/funasr/README.md).
 
+## Semantic Barge-In Model (Optional, Recommended for Full-Duplex)
+
+When `BARGE_IN_MODEL_PATH` is left empty, barge-in falls back to VAD-only interruption (any detected speech immediately cancels TTS). To filter out echo/noise (`IGNORE`) and listener backchannels (`BACKCHANNEL`, e.g., `"嗯"`, `"好的"`, `"继续"`) while still interrupting on real user barge-ins (`INTERRUPT`), the server supports an in-process Chinese semantic barge-in classifier (`internal/bargein`) running on ONNX Runtime via cgo (`~10–20 ms` per utterance on CPU).
+
+- **Model weights (Hugging Face, `CC-BY-NC-4.0`)**: [`bruseliu/chinese-macbert-bargein`](https://huggingface.co/bruseliu/chinese-macbert-bargein)
+- **Tracked in this repo**: [`models/bargein/vocab.txt`](models/bargein/vocab.txt) (107 KB)
+- **Downloaded locally (gitignored)**: `models/bargein/bargein_int8.onnx` (146 MB)
+
+Download the INT8 ONNX model into `models/bargein/`:
+
+```bash
+mkdir -p models/bargein
+
+# Option A: Direct download from Hugging Face
+curl -L -o models/bargein/bargein_int8.onnx \
+  https://huggingface.co/bruseliu/chinese-macbert-bargein/resolve/main/onnx/bargein_int8.onnx
+
+# Option B: Domestic mirror (hf-mirror.com)
+curl -L -o models/bargein/bargein_int8.onnx \
+  https://hf-mirror.com/bruseliu/chinese-macbert-bargein/resolve/main/onnx/bargein_int8.onnx
+```
+
+Or with the Hugging Face CLI:
+
+```bash
+hf download bruseliu/chinese-macbert-bargein onnx/bargein_int8.onnx --local-dir /tmp/bargein-dl && \
+  mv /tmp/bargein-dl/onnx/bargein_int8.onnx models/bargein/bargein_int8.onnx
+```
+
+Enable it in `.env`:
+
+```env
+BARGE_IN_ENABLED=true
+BARGE_IN_DRAIN_TIMEOUT_MS=500
+BARGE_IN_MODEL_PATH=models/bargein/bargein_int8.onnx
+BARGE_IN_VOCAB_PATH=models/bargein/vocab.txt
+BARGE_IN_INTERRUPT_THRESHOLD=0.75
+BARGE_IN_INTRA_THREADS=4
+```
+
+Verify the Go ONNX integration locally:
+
+```bash
+go test -v ./internal/bargein ./internal/voice -run "TestONNXClassifier|TestBargeIn"
+```
+
+> **Note**: The weights are experimental companion weights (`v0.1`, fine-tuned from `hfl/chinese-macbert-base` on `qualialabsAI/DuplexConv` + synthetic human-AI pairs) and inherit the **`CC-BY-NC-4.0`** non-commercial license. See the [Hugging Face Model Card](https://huggingface.co/bruseliu/chinese-macbert-bargein) for full evaluation scope, limitations, and PyTorch (`model.safetensors`) weights.
+
 With `VAD_PROVIDER=none`, no detector is created; audio sessions must provide a VAD processor before they can process microphone input.
 
 Streaming detection and ASR-facing audio gating are implemented by `internal/vad.AudioGate`, which maintains one 5-second circular audio buffer. The same buffer is used to accumulate Silero inference windows, snapshot the 800 ms speech-start pre-roll, and emit only `vad.AudioOutput{Chunk, VADEnd}` to the connection-level ASR stream. The repository carries a local copy of `github.com/streamer45/silero-vad-go` under `third_party/silero-vad-go` and uses a `go.mod` `replace` directive so the Silero detector exposes a single-frame `Infer(...)` method for true online processing:
